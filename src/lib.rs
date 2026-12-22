@@ -43,6 +43,19 @@
 //! assert_eq!(hit.start.bytes, 4);
 //! ```
 //!
+//! [`RankedMap`] is a sorted map built on top of it, which can also convert
+//! between keys and their positions:
+//!
+//! ```
+//! use canopy::RankedMap;
+//!
+//! let scores: RankedMap<u32, &str> = [(310, "ada"), (250, "bob"), (480, "cyd")]
+//!     .into_iter()
+//!     .collect();
+//! assert_eq!(scores.rank(&310), 1);
+//! assert_eq!(scores.select(2), Some((&480, &"cyd")));
+//! ```
+//!
 //! # Panics in user code
 //!
 //! If a user-supplied trait implementation or closure panics while a tree is
@@ -56,6 +69,7 @@
 extern crate alloc;
 
 mod iter;
+mod map;
 mod node;
 mod summary;
 mod tree;
@@ -64,5 +78,6 @@ mod tree;
 mod tests;
 
 pub use iter::Iter;
+pub use map::{MapIter, RankedMap};
 pub use summary::{Dimension, Item, Summary};
 pub use tree::{OutOfBounds, Seek, SumTree};

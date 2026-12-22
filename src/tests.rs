@@ -2,11 +2,12 @@
 //! split, merge and graft; `tests/` covers the real node sizes.
 extern crate std;
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use core::ops::{Bound, RangeBounds};
 use proptest::prelude::*;
 
 use crate::node::{Child, MAX_INNER, MAX_LEAF, MIN_INNER, MIN_LEAF, Node};
-use crate::{Dimension, Item, SumTree, Summary};
+use crate::{Dimension, Item, RankedMap, SumTree, Summary};
 
 /// Concatenation: not commutative, so it catches any ordering mistake.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -254,4 +255,112 @@ fn indices_at_the_limits() {
     let reversed = tree.range(7..2).len();
     assert_eq!(reversed, 0);
     assert_eq!(tree.iter().nth(usize::MAX), None);
+}
+
+#[derive(Clone, Debug)]
+enum MapOp {
+    Insert(String, u32),
+    Remove(String),
+    RemoveAt(usize),
+    Bump(String),
+    Split(String),
+    Snapshot,
+}
+
+fn bound<T>(kind: u8, key: T) -> Bound<T> {
+    match kind {
+        0 => Bound::Included(key),
+        1 => Bound::Excluded(key),
+        _ => Bound::Unbounded,
+    }
+}
+
+/// A small key space, so that keys collide often. `String` keys also exercise
+/// borrowed lookups.
+fn key() -> impl Strategy<Value = String> {
+    (0..200u8).prop_map(|n| std::format!("{n:03}"))
+}
+
+fn map_ops() -> impl Strategy<Value = Vec<MapOp>> {
+    let op = prop_oneof![
+        12 => (key(), any::<u32>()).prop_map(|(k, v)| MapOp::Insert(k, v)),
+        8 => key().prop_map(MapOp::Remove),
+        2 => (0..200usize).prop_map(MapOp::RemoveAt),
+        2 => key().prop_map(MapOp::Bump),
+        1 => key().prop_map(MapOp::Split),
+        1 => Just(MapOp::Snapshot),
+    ];
+    prop::collection::vec(op, 0..300)
+}
+
+fn check_map(map: &RankedMap<String, u32>, model: &BTreeMap<String, u32>) {
+    map.check();
+    assert_eq!(map.len(), model.len());
+    assert!(map.iter().eq(model));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    #[test]
+    fn behaves_like_btreemap(start in prop::collection::vec((key(), any::<u32>()), 0..200), ops in map_ops()) {
+        let mut model: BTreeMap<_, _> = start.iter().cloned().collect();
+        let mut map: RankedMap<_, _> = start.into_iter().collect();
+        let mut snapshots = Vec::new();
+        check_map(&map, &model);
+        for op in ops {
+            match op {
+                MapOp::Insert(k, v) => {
+                    prop_assert_eq!(map.insert(k.clone(), v), model.insert(k, v));
+                }
+                MapOp::Remove(k) => prop_assert_eq!(map.remove(k.as_str()), model.remove(&k)),
+                MapOp::RemoveAt(n) => {
+                    let entry = model.iter().nth(n).map(|(k, v)| (k.clone(), *v));
+                    if let Some((k, _)) = &entry { model.remove(k); }
+                    prop_assert_eq!(map.remove_at(n), entry);
+                }
+                MapOp::Bump(k) => {
+                    let new = map.get_mut(k.as_str()).map(|v| { *v ^= 1; *v });
+                    prop_assert_eq!(new, model.get_mut(&k).map(|v| { *v ^= 1; *v }));
+                }
+                MapOp::Split(k) => {
+                    let mut high = map.split_off(k.as_str());
+                    let high_model = model.split_off(&k);
+                    check_map(&high, &high_model);
+                    if high.len() > map.len() {
+                        core::mem::swap(&mut map, &mut high);
+                        model = high_model;
+                    }
+                }
+                MapOp::Snapshot => snapshots.push((map.clone(), model.clone())),
+            }
+            check_map(&map, &model);
+        }
+        for (map, model) in &snapshots {
+            check_map(map, model);
+        }
+    }
+
+    #[test]
+    fn map_queries_match_btreemap(
+        entries in prop::collection::vec((0..500u32, any::<u8>()), 0..300),
+        a in 0..520u32, b in 0..520u32, kinds in (0..3u8, 0..3u8),
+    ) {
+        let model: BTreeMap<_, _> = entries.iter().copied().collect();
+        let map: RankedMap<_, _> = entries.into_iter().collect();
+        prop_assert_eq!(map.get(&a), model.get(&a));
+        prop_assert_eq!(map.contains_key(&a), model.contains_key(&a));
+        prop_assert_eq!(map.rank(&a), model.range(..a).count());
+        prop_assert_eq!(map.select(a as usize), model.iter().nth(a as usize));
+        prop_assert_eq!(map.first(), model.first_key_value());
+        prop_assert_eq!(map.last(), model.last_key_value());
+
+        let range = map.range((bound(kinds.0, &a), bound(kinds.1, &b)));
+        let expected: Vec<_> = model
+            .iter()
+            .filter(|(k, _)| (bound(kinds.0, a), bound(kinds.1, b)).contains(*k))
+            .collect();
+        prop_assert_eq!(range.len(), expected.len());
+        prop_assert!(range.eq(expected));
+    }
 }

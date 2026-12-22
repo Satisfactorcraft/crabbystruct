@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::{
     fmt,
     ops::{Bound, Range, RangeBounds},
@@ -557,6 +558,51 @@ impl<T: Item> SumTree<T> {
             self.root.as_ref().map(|root| &root.child),
             clamp(range, self.len()),
         )
+    }
+
+    /// Finds the first item for which `item_reached` holds, given that items are
+    /// partitioned by it and that `reached` tells whether a subtree contains
+    /// such an item. Returns its index, or the length if there is none.
+    pub(crate) fn search(
+        &self,
+        reached: impl Fn(&T::Summary) -> bool,
+        item_reached: impl Fn(&T) -> bool,
+    ) -> (usize, Option<&T>) {
+        let mut index = 0;
+        let mut next = self.root.as_ref().map(|root| &*root.child.node);
+        while let Some(node) = next.take() {
+            match node {
+                Node::Leaf(items) => {
+                    let i = items.partition_point(|item| !item_reached(item));
+                    return (index + i, items.get(i));
+                }
+                Node::Inner(children) => {
+                    let i = children.partition_point(|child| !reached(&child.summary));
+                    index += children[..i].iter().map(|child| child.len).sum::<usize>();
+                    next = children.get(i).map(|child| &*child.node);
+                }
+            }
+        }
+        (index, None)
+    }
+
+    /// Mutable access to an item. The caller must not change its summary.
+    pub(crate) fn get_mut(&mut self, mut index: usize) -> Option<&mut T> {
+        let root = &mut self.root.as_mut()?.child;
+        if index >= root.len {
+            return None;
+        }
+        let mut node = &mut root.node;
+        loop {
+            match Arc::make_mut(node) {
+                Node::Leaf(items) => return items.get_mut(index),
+                Node::Inner(children) => {
+                    let (i, rest) = child_at(children, index, false);
+                    node = &mut children[i].node;
+                    index = rest;
+                }
+            }
+        }
     }
 
     fn check(&self, index: usize) -> Result<(), OutOfBounds> {
