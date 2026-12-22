@@ -1,0 +1,257 @@
+//! White-box tests. Nodes are tiny under `cfg(test)`, so these reach every
+//! split, merge and graft; `tests/` covers the real node sizes.
+extern crate std;
+
+use alloc::{string::String, sync::Arc, vec::Vec};
+use proptest::prelude::*;
+
+use crate::node::{Child, MAX_INNER, MAX_LEAF, MIN_INNER, MIN_LEAF, Node};
+use crate::{Dimension, Item, SumTree, Summary};
+
+/// Concatenation: not commutative, so it catches any ordering mistake.
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Text(String);
+
+impl Summary for Text {
+    fn add(&mut self, next: &Self) {
+        self.0.push_str(&next.0);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Letter(u8);
+
+impl Item for Letter {
+    type Summary = Text;
+    fn summary(&self) -> Text {
+        Text(String::from(char::from(b'a' + self.0 % 26)))
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Len(usize);
+
+impl Dimension<Text> for Len {
+    fn add_summary(&mut self, next: &Text) {
+        self.0 += next.0.len();
+    }
+}
+
+pub(crate) fn check<T: Item>(tree: &SumTree<T>)
+where
+    T::Summary: PartialEq + core::fmt::Debug,
+{
+    fn visit<T: Item>(child: &Child<T>, height: usize, is_root: bool)
+    where
+        T::Summary: PartialEq + core::fmt::Debug,
+    {
+        match &*child.node {
+            Node::Leaf(items) => {
+                assert_eq!(height, 0, "leaf at the wrong depth");
+                let min = if is_root { 1 } else { MIN_LEAF };
+                assert!((min..=MAX_LEAF).contains(&items.len()));
+                assert_eq!(child.len, items.len());
+                assert_eq!(child.summary, T::summarize(items));
+            }
+            Node::Inner(children) => {
+                assert!(height > 0, "inner node at leaf depth");
+                let min = if is_root { 2 } else { MIN_INNER };
+                assert!((min..=MAX_INNER).contains(&children.len()));
+                assert_eq!(child.len, children.iter().map(|c| c.len).sum::<usize>());
+                let summary = T::Summary::sum(children.iter().map(|c| &c.summary));
+                assert_eq!(child.summary, summary);
+                for child in children {
+                    visit(child, height - 1, false);
+                }
+            }
+        }
+    }
+    if let Some(root) = tree.root() {
+        visit(&root.child, root.height, true);
+    }
+}
+
+fn check_eq(tree: &SumTree<Letter>, model: &[Letter]) {
+    check(tree);
+    assert_eq!(tree.len(), model.len());
+    assert!(tree.iter().eq(model));
+    assert_eq!(tree.summary(), Letter::summarize(model));
+}
+
+fn letters(max: usize) -> impl Strategy<Value = Vec<Letter>> {
+    prop::collection::vec((0..26u8).prop_map(Letter), 0..max)
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Push(u8),
+    Pop,
+    Insert(prop::sample::Index, u8),
+    Remove(prop::sample::Index),
+    Replace(prop::sample::Index, u8),
+    Append(Vec<Letter>),
+    Prepend(Vec<Letter>),
+    Truncate(prop::sample::Index),
+    Rotate(prop::sample::Index),
+    Snapshot,
+}
+
+fn ops() -> impl Strategy<Value = Vec<Op>> {
+    let at = any::<prop::sample::Index>;
+    let op = prop_oneof![
+        3 => any::<u8>().prop_map(Op::Push),
+        2 => Just(Op::Pop),
+        8 => (at(), any::<u8>()).prop_map(|(i, x)| Op::Insert(i, x)),
+        8 => at().prop_map(Op::Remove),
+        2 => (at(), any::<u8>()).prop_map(|(i, x)| Op::Replace(i, x)),
+        2 => letters(80).prop_map(Op::Append),
+        2 => letters(80).prop_map(Op::Prepend),
+        1 => at().prop_map(Op::Truncate),
+        2 => at().prop_map(Op::Rotate),
+        1 => Just(Op::Snapshot),
+    ];
+    prop::collection::vec(op, 0..120)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+    #[test]
+    fn behaves_like_vec(start in letters(300), ops in ops()) {
+        let mut model = start.clone();
+        let mut tree: SumTree<Letter> = start.into_iter().collect();
+        let mut snapshots = Vec::new();
+        check_eq(&tree, &model);
+        for op in ops {
+            let len = model.len();
+            match op {
+                Op::Push(x) => { tree.push(Letter(x)); model.push(Letter(x)); }
+                Op::Pop => prop_assert_eq!(tree.pop(), model.pop()),
+                Op::Insert(i, x) => {
+                    let i = i.index(len + 1);
+                    prop_assert!(tree.insert(i, Letter(x)).is_ok());
+                    model.insert(i, Letter(x));
+                }
+                Op::Remove(i) if len > 0 => {
+                    let i = i.index(len);
+                    prop_assert_eq!(tree.remove(i), Some(model.remove(i)));
+                }
+                Op::Replace(i, x) if len > 0 => {
+                    let i = i.index(len);
+                    let old = core::mem::replace(&mut model[i], Letter(x));
+                    prop_assert_eq!(tree.replace(i, Letter(x)), Some(old));
+                }
+                Op::Remove(_) | Op::Replace(..) => {
+                    prop_assert_eq!(tree.remove(0), None);
+                    prop_assert_eq!(tree.replace(0, Letter(0)), None);
+                }
+                Op::Append(items) => {
+                    model.extend(items.iter().cloned());
+                    tree.extend(items);
+                }
+                Op::Prepend(items) => {
+                    model.splice(0..0, items.iter().cloned());
+                    let mut front: SumTree<Letter> = items.into_iter().collect();
+                    front.append(core::mem::take(&mut tree));
+                    tree = front;
+                }
+                Op::Truncate(i) => {
+                    let i = i.index(len + 1);
+                    let tail = tree.split_off(i).unwrap();
+                    check_eq(&tail, &model.split_off(i));
+                }
+                Op::Rotate(i) => {
+                    let i = i.index(len + 1);
+                    let mut tail = tree.split_off(i).unwrap();
+                    check(&tree);
+                    check(&tail);
+                    tail.append(tree);
+                    tree = tail;
+                    model.rotate_left(i);
+                }
+                Op::Snapshot => snapshots.push((tree.clone(), model.clone())),
+            }
+            check_eq(&tree, &model);
+        }
+        // Copy-on-write must never leak changes into earlier clones.
+        for (tree, model) in &snapshots {
+            check_eq(tree, model);
+        }
+    }
+
+    #[test]
+    fn queries_match_vec(items in letters(300), a in 0..320usize, b in 0..320usize) {
+        let tree: SumTree<Letter> = items.iter().cloned().collect();
+        let end = b.min(items.len());
+        let slice = &items[a.min(end)..end];
+
+        prop_assert_eq!(tree.get(a), items.get(a));
+        prop_assert!(tree.range(a..b).eq(slice));
+        prop_assert!(tree.range(a..b).rev().eq(slice.iter().rev()));
+        prop_assert_eq!(tree.summary_of::<Text>(a..b), Letter::summarize(slice));
+
+        let (hit, (text, len)) = {
+            let hit = tree.seek(|end: &(Text, Len)| end.1.0 > a);
+            (hit.index, hit.start)
+        };
+        prop_assert_eq!(hit, a.min(items.len()));
+        prop_assert_eq!(len.0, hit);
+        prop_assert_eq!(text, Letter::summarize(&items[..hit]));
+        prop_assert_eq!(tree.seek(|end: &Len| end.0 > a).item, items.get(a));
+    }
+
+    #[test]
+    fn iterates_from_both_ends(items in letters(200), steps in prop::collection::vec((0..3u8, 0..12usize), 0..200)) {
+        let tree: SumTree<Letter> = items.iter().cloned().collect();
+        let (mut actual, mut expected) = (tree.iter(), items.iter());
+        for (kind, n) in steps {
+            match kind {
+                0 => prop_assert_eq!(actual.next(), expected.next()),
+                1 => prop_assert_eq!(actual.next_back(), expected.next_back()),
+                _ => prop_assert_eq!(actual.nth(n), expected.nth(n)),
+            }
+            prop_assert_eq!(actual.len(), expected.len());
+        }
+        prop_assert!(actual.eq(expected));
+    }
+}
+
+#[test]
+fn a_predicate_that_is_not_monotonic_does_not_panic() {
+    let tree: SumTree<Letter> = (0..100).map(Letter).collect();
+    let mut calls = 0;
+    let hit = tree.seek(|_: &Len| {
+        calls += 1;
+        calls == 1
+    });
+    assert_eq!(hit.start.0, hit.index);
+    assert_eq!(hit.item, tree.get(hit.index));
+}
+
+#[test]
+fn clones_share_untouched_nodes() {
+    let original: SumTree<Letter> = (0..200).map(Letter).collect();
+    let mut changed = original.clone();
+    changed.replace(0, Letter(9));
+    let last_child = |tree: &SumTree<Letter>| match &*tree.root().unwrap().child.node {
+        Node::Inner(children) => Arc::clone(&children.last().unwrap().node),
+        Node::Leaf(_) => panic!("tree is too small"),
+    };
+    assert!(Arc::ptr_eq(&last_child(&original), &last_child(&changed)));
+}
+
+#[test]
+fn indices_at_the_limits() {
+    let mut tree: SumTree<Letter> = (0..10).map(Letter).collect();
+    assert_eq!(tree.get(usize::MAX), None);
+    assert_eq!(tree.remove(usize::MAX), None);
+    assert!(tree.insert(usize::MAX, Letter(0)).is_err());
+    assert!(tree.split_off(11).is_err());
+    assert_eq!(tree.len(), 10);
+    assert_eq!(tree.range(..=usize::MAX).len(), 10);
+    assert_eq!(tree.range(usize::MAX..).len(), 0);
+    #[allow(clippy::reversed_empty_ranges)]
+    let reversed = tree.range(7..2).len();
+    assert_eq!(reversed, 0);
+    assert_eq!(tree.iter().nth(usize::MAX), None);
+}

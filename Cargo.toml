@@ -1,0 +1,17 @@
+[package]
+name = "canopy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "A summarized B+ tree: an ordered sequence where every node caches a user-defined summary of its subtree."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Satisfactorcraft/crabbystruct"
+keywords = ["btree", "tree", "sumtree", "order-statistics", "no_std"]
+categories = ["data-structures", "no-std"]
+# The name `canopy` is already taken on crates.io; rename before publishing.
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1.12"
