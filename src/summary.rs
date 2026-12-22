@@ -20,6 +20,11 @@
 /// assert_eq!(total.0, 3);
 /// ```
 pub trait Summary: Clone + Default {
+    /// Whether the summary of a run is just that of its last item, which lets
+    /// edits elsewhere in the run leave it alone. Internal to `RankedMap`.
+    #[doc(hidden)]
+    const LAST_ONLY: bool = false;
+
     /// Extends `self` with the summary of the items directly after it.
     ///
     /// ```

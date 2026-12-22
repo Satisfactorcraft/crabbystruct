@@ -6,7 +6,7 @@ use core::{
     ops::{Bound, RangeBounds},
 };
 
-use crate::{Item, Iter, SumTree, Summary, tree::clamp};
+use crate::{Item, Iter, SumTree, Summary, node::Path, tree::clamp};
 
 /// A sorted map that knows the position of every key.
 ///
@@ -51,6 +51,8 @@ impl<K> Default for MaxKey<K> {
 }
 
 impl<K: Clone> Summary for MaxKey<K> {
+    const LAST_ONLY: bool = true;
+
     fn add(&mut self, next: &Self) {
         if next.0.is_some() {
             self.0.clone_from(&next.0);
@@ -127,8 +129,8 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
     }
 
     /// Position of the first key that is not less than `key` (or, if `after`,
-    /// that is greater), and the entry there.
-    fn search<Q: Ord + ?Sized>(&self, key: &Q, after: bool) -> (usize, Option<&Entry<K, V>>)
+    /// that is greater).
+    fn search<Q: Ord + ?Sized>(&self, key: &Q, after: bool) -> usize
     where
         K: Borrow<Q>,
     {
@@ -136,21 +138,23 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
             let other: &Q = other.borrow();
             if after { other > key } else { other >= key }
         };
-        self.tree.search(
+        self.tree.find_index(
             |max| max.0.as_ref().is_some_and(reached),
             |entry| reached(&entry.key),
         )
     }
 
-    /// Position of `key` if it is present, else where it would be inserted.
-    fn locate<Q: Ord + ?Sized>(&self, key: &Q) -> Result<usize, usize>
+    /// The entry of `key`, if present, and the path to it or to where it would
+    /// be inserted. `None` if the map is empty.
+    fn trace<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(Path, Option<&Entry<K, V>>)>
     where
         K: Borrow<Q>,
     {
-        match self.search(key, false) {
-            (index, Some(entry)) if entry.key.borrow() == key => Ok(index),
-            (index, _) => Err(index),
-        }
+        let (path, entry) = self.tree.trace(
+            |max| max.0.as_ref().is_some_and(|max| max.borrow() >= key),
+            |entry| entry.key.borrow() >= key,
+        )?;
+        Some((path, entry.filter(|entry| entry.key.borrow() == key)))
     }
 
     /// The value of `key`.
@@ -165,7 +169,10 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        let entry = self.search(key, false).1?;
+        let entry = self.tree.find(
+            |max| max.0.as_ref().is_some_and(|max| max.borrow() >= key),
+            |entry| entry.key.borrow() >= key,
+        )?;
         (entry.key.borrow() == key).then_some(&entry.value)
     }
 
@@ -181,8 +188,8 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        let index = self.locate(key).ok()?;
-        self.tree.get_mut(index).map(|entry| &mut entry.value)
+        let (path, _) = self.trace(key).filter(|(_, entry)| entry.is_some())?;
+        self.tree.get_mut(path).map(|entry| &mut entry.value)
     }
 
     /// Whether `key` is present.
@@ -209,14 +216,17 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
     /// assert_eq!(map.insert("a", 2), Some(1));
     /// ```
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        match self.locate(&key) {
-            Ok(index) => {
-                let entry = self.tree.get_mut(index)?;
+        match self.trace(&key) {
+            Some((path, Some(_))) => {
+                let entry = self.tree.get_mut(path)?;
                 Some(core::mem::replace(&mut entry.value, value))
             }
-            Err(index) => {
-                let inserted = self.tree.insert(index, Entry { key, value });
-                debug_assert!(inserted.is_ok());
+            Some((path, None)) => {
+                self.tree.insert_at(path, Entry { key, value });
+                None
+            }
+            None => {
+                self.tree.push(Entry { key, value });
                 None
             }
         }
@@ -234,8 +244,8 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        let index = self.locate(key).ok()?;
-        self.remove_at(index).map(|(_, value)| value)
+        let (path, _) = self.trace(key).filter(|(_, entry)| entry.is_some())?;
+        self.tree.remove_at(path).map(|entry| entry.value)
     }
 
     /// Removes the entry at position `rank`.
@@ -262,7 +272,7 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.search(key, false).0
+        self.search(key, false)
     }
 
     /// The entry at position `rank`, counting from the smallest key.
@@ -374,13 +384,13 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
         K: Borrow<Q>,
     {
         let start = match range.start_bound() {
-            Bound::Included(key) => self.search(*key, false).0,
-            Bound::Excluded(key) => self.search(*key, true).0,
+            Bound::Included(key) => self.search(*key, false),
+            Bound::Excluded(key) => self.search(*key, true),
             Bound::Unbounded => 0,
         };
         let end = match range.end_bound() {
-            Bound::Included(key) => self.search(*key, true).0,
-            Bound::Excluded(key) => self.search(*key, false).0,
+            Bound::Included(key) => self.search(*key, true),
+            Bound::Excluded(key) => self.search(*key, false),
             Bound::Unbounded => self.len(),
         };
         self.range_by_rank(start..end)

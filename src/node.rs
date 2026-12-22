@@ -10,9 +10,12 @@ use alloc::{sync::Arc, vec::Vec};
 
 use crate::{Item, Summary};
 
+// Chosen by benchmark, out of 16, 32 and 64. Larger nodes make lookups and
+// appends faster, but seeking and editing shared trees slower.
+//
 // Unit tests use tiny nodes so that small inputs already build deep trees.
-pub(crate) const MAX_LEAF: usize = if cfg!(test) { 6 } else { 16 };
-pub(crate) const MAX_INNER: usize = if cfg!(test) { 6 } else { 16 };
+pub(crate) const MAX_LEAF: usize = if cfg!(test) { 6 } else { 32 };
+pub(crate) const MAX_INNER: usize = if cfg!(test) { 6 } else { 32 };
 pub(crate) const MIN_LEAF: usize = min_for(MAX_LEAF);
 pub(crate) const MIN_INNER: usize = min_for(MAX_INNER);
 
@@ -89,6 +92,85 @@ pub(crate) fn child_at<T: Item>(
     (last, index)
 }
 
+/// Directions from a node to one of its items.
+pub(crate) trait Route<T: Item> {
+    /// The child to continue in.
+    fn child(&mut self, children: &[Child<T>]) -> usize;
+    /// The position in the leaf.
+    fn item(&self) -> usize;
+}
+
+/// Leads to the item at an index.
+pub(crate) struct ToItem(pub(crate) usize);
+
+impl<T: Item> Route<T> for ToItem {
+    fn child(&mut self, children: &[Child<T>]) -> usize {
+        let (i, index) = child_at(children, self.0, false);
+        self.0 = index;
+        i
+    }
+
+    fn item(&self) -> usize {
+        self.0
+    }
+}
+
+/// Leads to the gap before an index, which may be the end of the tree.
+pub(crate) struct ToGap(pub(crate) usize);
+
+impl<T: Item> Route<T> for ToGap {
+    fn child(&mut self, children: &[Child<T>]) -> usize {
+        let (i, index) = child_at(children, self.0, true);
+        self.0 = index;
+        i
+    }
+
+    fn item(&self) -> usize {
+        self.0
+    }
+}
+
+/// The route taken by an earlier search, to follow it again without searching.
+///
+/// The slot at each level is packed into one byte of an integer. That is a lot
+/// faster than an array, which would be written bytewise and then copied.
+///
+/// There is room for 16 levels. With at least 8 children per node, a tree that
+/// deep would need 2^48 items.
+#[derive(Default)]
+pub(crate) struct Path {
+    slots: u128,
+    shift: u32,
+    item: usize,
+}
+
+const _: () = assert!(cfg!(test) || (MIN_INNER >= 8 && MAX_INNER <= 256));
+
+impl Path {
+    pub(crate) fn enter(&mut self, child: usize) {
+        self.slots |= (child as u128) << self.shift;
+        self.shift += 8;
+    }
+
+    /// Completes the path, and rewinds it to the root for following it.
+    pub(crate) fn finish(&mut self, item: usize) {
+        self.item = item;
+        self.shift = 0;
+    }
+}
+
+impl<T: Item> Route<T> for Path {
+    fn child(&mut self, _: &[Child<T>]) -> usize {
+        let slot = (self.slots >> self.shift) as u8;
+        self.shift += 8;
+        usize::from(slot)
+    }
+
+    fn item(&self) -> usize {
+        self.item
+    }
+}
+
 impl<T: Item> Child<T> {
     pub(crate) fn leaf(items: Vec<T>) -> Self {
         Child {
@@ -107,16 +189,23 @@ impl<T: Item> Child<T> {
     }
 
     fn refresh(&mut self) {
-        match &*self.node {
-            Node::Leaf(items) => {
-                self.len = items.len();
-                self.summary = T::summarize(items);
-            }
-            Node::Inner(children) => {
-                self.len = children.iter().map(|child| child.len).sum();
-                self.summary = T::Summary::sum(children.iter().map(|child| &child.summary));
-            }
+        self.len = match &*self.node {
+            Node::Leaf(items) => items.len(),
+            Node::Inner(children) => children.iter().map(|child| child.len).sum(),
+        };
+        self.refresh_summary(true);
+    }
+
+    /// Recomputes the summary after an edit. `at_end` tells whether that could
+    /// have affected the last item.
+    fn refresh_summary(&mut self, at_end: bool) {
+        if T::Summary::LAST_ONLY && !at_end {
+            return;
         }
+        self.summary = match &*self.node {
+            Node::Leaf(items) => T::summarize(items),
+            Node::Inner(children) => T::Summary::sum(children.iter().map(|child| &child.summary)),
+        };
     }
 
     fn is_underfull(&self) -> bool {
@@ -158,32 +247,51 @@ impl<T: Item> Child<T> {
         sibling
     }
 
-    /// Inserts at `index <= len`. Returns the new right sibling on a split.
-    pub(crate) fn insert(&mut self, index: usize, item: T) -> Option<Child<T>> {
+    /// Inserts at the end of `route`. Returns the new right sibling on a split.
+    pub(crate) fn insert(&mut self, mut route: impl Route<T>, item: T) -> Option<Child<T>> {
+        self.insert_along(&mut route, item)
+    }
+
+    fn insert_along(&mut self, route: &mut impl Route<T>, item: T) -> Option<Child<T>> {
+        let at_end;
         let sibling = match Arc::make_mut(&mut self.node) {
             Node::Leaf(items) => {
-                items.insert(index, item);
+                let i = route.item();
+                at_end = i == items.len();
+                items.insert(i, item);
                 split_if_over(items, MAX_LEAF).map(Child::leaf)
             }
             Node::Inner(children) => {
-                let (i, index) = child_at(children, index, true);
-                if let Some(extra) = children[i].insert(index, item) {
+                let i = route.child(children);
+                at_end = i == children.len() - 1;
+                if let Some(extra) = children[i].insert_along(route, item) {
                     children.insert(i + 1, extra);
                 }
                 split_if_over(children, MAX_INNER).map(Child::inner)
             }
         };
-        self.refresh();
+        if sibling.is_some() {
+            self.refresh();
+        } else {
+            self.len += 1;
+            self.refresh_summary(at_end);
+        }
         sibling
     }
 
-    /// Removes the item at `index < len`. May leave this node underfull.
-    pub(crate) fn remove(&mut self, index: usize) -> T {
+    /// Removes the item at the end of `route`. May leave this node underfull.
+    pub(crate) fn remove(&mut self, route: &mut impl Route<T>) -> T {
+        let at_end;
         let item = match Arc::make_mut(&mut self.node) {
-            Node::Leaf(items) => items.remove(index),
+            Node::Leaf(items) => {
+                let i = route.item();
+                at_end = i == items.len() - 1;
+                items.remove(i)
+            }
             Node::Inner(children) => {
-                let (i, index) = child_at(children, index, false);
-                let item = children[i].remove(index);
+                let i = route.child(children);
+                at_end = i == children.len() - 1;
+                let item = children[i].remove(route);
                 if children[i].is_underfull() {
                     let left = i.saturating_sub(1);
                     let right = children.remove(left + 1);
@@ -194,21 +302,40 @@ impl<T: Item> Child<T> {
                 item
             }
         };
-        self.refresh();
+        self.len -= 1;
+        self.refresh_summary(at_end);
         item
     }
 
-    /// Calls `f` on the item at `index < len` and updates summaries.
-    pub(crate) fn update<R>(&mut self, index: usize, f: impl FnOnce(&mut T) -> R) -> R {
+    /// Calls `f` on the item at the end of `route` and updates summaries.
+    pub(crate) fn update<R>(
+        &mut self,
+        route: &mut impl Route<T>,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> R {
         let result = match Arc::make_mut(&mut self.node) {
-            Node::Leaf(items) => f(&mut items[index]),
+            Node::Leaf(items) => f(&mut items[route.item()]),
             Node::Inner(children) => {
-                let (i, index) = child_at(children, index, false);
-                children[i].update(index, f)
+                let i = route.child(children);
+                children[i].update(route, f)
             }
         };
-        self.refresh();
+        self.refresh_summary(true);
         result
+    }
+
+    /// Mutable access to an item. The caller must not change its summary.
+    pub(crate) fn get_mut(&mut self, mut route: impl Route<T>) -> Option<&mut T> {
+        let mut node = &mut self.node;
+        loop {
+            match Arc::make_mut(node) {
+                Node::Leaf(items) => return items.get_mut(route.item()),
+                Node::Inner(children) => {
+                    let i = route.child(children);
+                    node = &mut children[i].node;
+                }
+            }
+        }
     }
 
     /// Joins `right`, a node of the same height, onto `self`. Whatever does not

@@ -68,6 +68,11 @@
 
 extern crate alloc;
 
+/// Keeps the example in the README compiling.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod iter;
 mod map;
 mod node;

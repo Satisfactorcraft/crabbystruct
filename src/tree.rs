@@ -1,4 +1,3 @@
-use alloc::sync::Arc;
 use core::{
     fmt,
     ops::{Bound, Range, RangeBounds},
@@ -6,7 +5,7 @@ use core::{
 
 use crate::{
     Dimension, Item, Iter,
-    node::{Child, Node, Root, child_at},
+    node::{Child, Node, Path, Root, Route, ToGap, ToItem, child_at},
 };
 
 /// An ordered sequence of items that caches a summary of every subtree.
@@ -98,6 +97,42 @@ pub(crate) fn clamp(range: impl RangeBounds<usize>, len: usize) -> Range<usize> 
         Bound::Unbounded => 0,
     };
     start.min(end)..end
+}
+
+/// Extends `start` over entries for as long as `reached` does not hold, and
+/// returns the position of the entry that reaches it, or the length if none does.
+///
+/// `reached` is monotonic, so whole blocks can be skipped with a single call.
+#[inline]
+fn scan<E, D: Clone>(
+    entries: &[E],
+    start: &mut D,
+    add: impl Fn(&mut D, &E),
+    mut reached: impl FnMut(&D) -> bool,
+) -> usize {
+    const BLOCK: usize = 8;
+    for (block, entries) in entries.chunks(BLOCK).enumerate() {
+        let mut end = start.clone();
+        for entry in entries {
+            add(&mut end, entry);
+        }
+        if !reached(&end) {
+            *start = end;
+            continue;
+        }
+        // It is in this block, and if it is not an earlier entry, it is the last.
+        let last = entries.len() - 1;
+        for (i, entry) in entries[..last].iter().enumerate() {
+            let mut end = start.clone();
+            add(&mut end, entry);
+            if reached(&end) {
+                return block * BLOCK + i;
+            }
+            *start = end;
+        }
+        return block * BLOCK + last;
+    }
+    entries.len()
 }
 
 impl<T: Item> SumTree<T> {
@@ -317,39 +352,33 @@ impl<T: Item> SumTree<T> {
         &self,
         mut reached: impl FnMut(&D) -> bool,
     ) -> Seek<'_, T, D> {
-        let mut index = 0;
         let mut start = D::default();
-        let mut next = self.root.as_ref().map(|root| &*root.child.node);
-        while let Some(node) = next.take() {
+        let Some(root) = &self.root else {
+            let (index, item) = (0, None);
+            return Seek { index, start, item };
+        };
+        let mut index = 0;
+        let mut node = &*root.child.node;
+        loop {
             match node {
                 Node::Leaf(items) => {
-                    for item in items {
-                        let mut end = start.clone();
-                        end.add_summary(&item.summary());
-                        if reached(&end) {
-                            let item = Some(item);
-                            return Seek { index, start, item };
-                        }
-                        start = end;
-                        index += 1;
-                    }
+                    let add = |total: &mut D, item: &T| total.add_summary(&item.summary());
+                    let i = scan(items, &mut start, add, &mut reached);
+                    let (index, item) = (index + i, items.get(i));
+                    return Seek { index, start, item };
                 }
                 Node::Inner(children) => {
-                    for child in children {
-                        let mut end = start.clone();
-                        end.add_summary(&child.summary);
-                        if reached(&end) {
-                            next = Some(&*child.node);
-                            break;
-                        }
-                        start = end;
-                        index += child.len;
-                    }
+                    let add = |total: &mut D, child: &Child<T>| total.add_summary(&child.summary);
+                    let i = scan(children, &mut start, add, &mut reached);
+                    index += children[..i].iter().map(|child| child.len).sum::<usize>();
+                    let Some(child) = children.get(i) else {
+                        let item = None;
+                        return Seek { index, start, item };
+                    };
+                    node = &child.node;
                 }
             }
         }
-        let item = self.get(index);
-        Seek { index, start, item }
     }
 
     /// Appends an item.
@@ -411,13 +440,7 @@ impl<T: Item> SumTree<T> {
     /// ```
     pub fn insert(&mut self, index: usize, item: T) -> Result<(), OutOfBounds> {
         self.check(index)?;
-        match &mut self.root {
-            Some(root) => {
-                let sibling = root.child.insert(index, item);
-                root.grow(sibling, true);
-            }
-            None => self.push(item),
-        }
+        self.insert_at(ToGap(index), item);
         Ok(())
     }
 
@@ -437,10 +460,7 @@ impl<T: Item> SumTree<T> {
         if index >= self.len() {
             return None;
         }
-        let mut root = self.root.take()?;
-        let item = root.child.remove(index);
-        self.root = root.shrink();
-        Some(item)
+        self.remove_at(ToItem(index))
     }
 
     /// Replaces the item at `index`, returning the old one. If there is none,
@@ -475,7 +495,7 @@ impl<T: Item> SumTree<T> {
     /// ```
     pub fn update<R>(&mut self, index: usize, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let root = self.root.as_mut()?;
-        (index < root.child.len).then(|| root.child.update(index, f))
+        (index < root.child.len).then(|| root.child.update(&mut ToItem(index), f))
     }
 
     /// Moves all of `other` to the end of this tree, in `O(log n)`.
@@ -562,47 +582,89 @@ impl<T: Item> SumTree<T> {
 
     /// Finds the first item for which `item_reached` holds, given that items are
     /// partitioned by it and that `reached` tells whether a subtree contains
-    /// such an item. Returns its index, or the length if there is none.
-    pub(crate) fn search(
+    /// such an item. Returns its position in its leaf, or the end of the last
+    /// leaf if there is none. `enter` is told about each child entered.
+    #[inline]
+    fn descend(
         &self,
         reached: impl Fn(&T::Summary) -> bool,
         item_reached: impl Fn(&T) -> bool,
-    ) -> (usize, Option<&T>) {
-        let mut index = 0;
-        let mut next = self.root.as_ref().map(|root| &*root.child.node);
-        while let Some(node) = next.take() {
+        mut enter: impl FnMut(&[Child<T>], usize),
+    ) -> Option<(usize, Option<&T>)> {
+        let mut node = &*self.root.as_ref()?.child.node;
+        loop {
             match node {
                 Node::Leaf(items) => {
                     let i = items.partition_point(|item| !item_reached(item));
-                    return (index + i, items.get(i));
+                    return Some((i, items.get(i)));
                 }
                 Node::Inner(children) => {
-                    let i = children.partition_point(|child| !reached(&child.summary));
-                    index += children[..i].iter().map(|child| child.len).sum::<usize>();
-                    next = children.get(i).map(|child| &*child.node);
+                    // If nothing before the last child matches, it must be there.
+                    let before_last = &children[..children.len() - 1];
+                    let i = before_last.partition_point(|child| !reached(&child.summary));
+                    enter(children, i);
+                    node = &children[i].node;
                 }
             }
         }
-        (index, None)
+    }
+
+    /// The item found by [`descend`](Self::descend).
+    pub(crate) fn find(
+        &self,
+        reached: impl Fn(&T::Summary) -> bool,
+        item_reached: impl Fn(&T) -> bool,
+    ) -> Option<&T> {
+        self.descend(reached, item_reached, |_, _| {})?.1
+    }
+
+    /// The index of the item found by [`descend`](Self::descend), or the length.
+    pub(crate) fn find_index(
+        &self,
+        reached: impl Fn(&T::Summary) -> bool,
+        item_reached: impl Fn(&T) -> bool,
+    ) -> usize {
+        let mut index = 0;
+        let found = self.descend(reached, item_reached, |children, i| {
+            index += children[..i].iter().map(|child| child.len).sum::<usize>();
+        });
+        index + found.map_or(0, |(i, _)| i)
+    }
+
+    /// The item found by [`descend`](Self::descend), and the way to it.
+    pub(crate) fn trace(
+        &self,
+        reached: impl Fn(&T::Summary) -> bool,
+        item_reached: impl Fn(&T) -> bool,
+    ) -> Option<(Path, Option<&T>)> {
+        let mut path = Path::default();
+        let (i, item) = self.descend(reached, item_reached, |_, i| path.enter(i))?;
+        path.finish(i);
+        Some((path, item))
+    }
+
+    /// Inserts before the item that `route` leads to.
+    pub(crate) fn insert_at(&mut self, route: impl Route<T>, item: T) {
+        match &mut self.root {
+            Some(root) => {
+                let sibling = root.child.insert(route, item);
+                root.grow(sibling, true);
+            }
+            None => self.push(item),
+        }
+    }
+
+    /// Removes the item that `route` leads to, which must exist.
+    pub(crate) fn remove_at(&mut self, mut route: impl Route<T>) -> Option<T> {
+        let mut root = self.root.take()?;
+        let item = root.child.remove(&mut route);
+        self.root = root.shrink();
+        Some(item)
     }
 
     /// Mutable access to an item. The caller must not change its summary.
-    pub(crate) fn get_mut(&mut self, mut index: usize) -> Option<&mut T> {
-        let root = &mut self.root.as_mut()?.child;
-        if index >= root.len {
-            return None;
-        }
-        let mut node = &mut root.node;
-        loop {
-            match Arc::make_mut(node) {
-                Node::Leaf(items) => return items.get_mut(index),
-                Node::Inner(children) => {
-                    let (i, rest) = child_at(children, index, false);
-                    node = &mut children[i].node;
-                    index = rest;
-                }
-            }
-        }
+    pub(crate) fn get_mut(&mut self, route: impl Route<T>) -> Option<&mut T> {
+        self.root.as_mut()?.child.get_mut(route)
     }
 
     fn check(&self, index: usize) -> Result<(), OutOfBounds> {
