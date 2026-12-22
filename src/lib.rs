@@ -56,6 +56,8 @@
 //! assert_eq!(scores.select(2), Some((&480, &"cyd")));
 //! ```
 //!
+//! [`RankedSet`] is the same without values.
+//!
 //! # Panics in user code
 //!
 //! If a user-supplied trait implementation or closure panics while a tree is
@@ -73,16 +75,20 @@ extern crate alloc;
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+mod entry;
 mod iter;
 mod map;
 mod node;
+mod set;
 mod summary;
 mod tree;
 
 #[cfg(test)]
 mod tests;
 
-pub use iter::Iter;
-pub use map::{MapIter, RankedMap};
+pub use entry::{Entry, OccupiedEntry, VacantEntry};
+pub use iter::{IntoIter, Iter};
+pub use map::{MapIntoIter, MapIter, RankedMap};
+pub use set::{RankedSet, SetIntoIter, SetIter};
 pub use summary::{Dimension, Item, Summary};
 pub use tree::{OutOfBounds, Seek, SumTree};

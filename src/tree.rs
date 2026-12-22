@@ -1,10 +1,11 @@
 use core::{
     fmt,
+    hash::{Hash, Hasher},
     ops::{Bound, Range, RangeBounds},
 };
 
 use crate::{
-    Dimension, Item, Iter,
+    Dimension, IntoIter, Item, Iter,
     node::{Child, Node, Path, Root, Route, ToGap, ToItem, child_at},
 };
 
@@ -546,6 +547,97 @@ impl<T: Item> SumTree<T> {
         Ok(SumTree { root: right })
     }
 
+    /// Copies out a range, in `O(log n)`: the new tree shares its nodes with this
+    /// one. Parts of the range that are out of bounds are ignored.
+    ///
+    /// ```
+    /// # use canopy::{Item, SumTree, Summary};
+    /// # #[derive(Clone, Default, Debug, PartialEq)] struct Total(u32);
+    /// # impl Summary for Total { fn add(&mut self, next: &Self) { self.0 += next.0; } }
+    /// # #[derive(Clone, Debug, PartialEq)] struct Num(u32);
+    /// # impl Item for Num { type Summary = Total; fn summary(&self) -> Total { Total(self.0) } }
+    /// let tree: SumTree<Num> = (0..100).map(Num).collect();
+    /// let slice = tree.slice(40..60);
+    /// assert_eq!((slice.len(), slice.first()), (20, Some(&Num(40))));
+    /// assert_eq!(tree.len(), 100);
+    /// ```
+    pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
+        let range = clamp(range, self.len());
+        let [_, middle, _] = self.clone().split_around(range);
+        SumTree { root: middle }
+    }
+
+    /// Replaces a range with the items of another tree, and returns what was
+    /// there. Takes `O(log n)`, no matter how many items are moved. Parts of the
+    /// range that are out of bounds are ignored.
+    ///
+    /// An empty range inserts without removing anything.
+    ///
+    /// ```
+    /// # use canopy::{Item, SumTree, Summary};
+    /// # #[derive(Clone, Default, Debug, PartialEq)] struct Total(u32);
+    /// # impl Summary for Total { fn add(&mut self, next: &Self) { self.0 += next.0; } }
+    /// # #[derive(Clone, Debug, PartialEq)] struct Num(u32);
+    /// # impl Item for Num { type Summary = Total; fn summary(&self) -> Total { Total(self.0) } }
+    /// let mut tree: SumTree<Num> = (0..6).map(Num).collect();
+    /// let old = tree.splice(1..5, [Num(70), Num(80)].into_iter().collect());
+    /// assert!(old.iter().eq(&[Num(1), Num(2), Num(3), Num(4)]));
+    /// assert!(tree.iter().eq(&[Num(0), Num(70), Num(80), Num(5)]));
+    /// ```
+    pub fn splice(&mut self, range: impl RangeBounds<usize>, with: Self) -> Self {
+        let range = clamp(range, self.len());
+        let [left, middle, right] = core::mem::take(self).split_around(range);
+        self.root = Root::join(Root::join(left, with.root), right);
+        SumTree { root: middle }
+    }
+
+    /// Removes a range and returns it, in `O(log n)`. Parts of the range that
+    /// are out of bounds are ignored.
+    ///
+    /// ```
+    /// # use canopy::{Item, SumTree, Summary};
+    /// # #[derive(Clone, Default, Debug, PartialEq)] struct Total(u32);
+    /// # impl Summary for Total { fn add(&mut self, next: &Self) { self.0 += next.0; } }
+    /// # #[derive(Clone, Debug, PartialEq)] struct Num(u32);
+    /// # impl Item for Num { type Summary = Total; fn summary(&self) -> Total { Total(self.0) } }
+    /// let mut tree: SumTree<Num> = (0..100).map(Num).collect();
+    /// let removed = tree.remove_range(10..90);
+    /// assert_eq!((tree.len(), removed.len()), (20, 80));
+    /// ```
+    pub fn remove_range(&mut self, range: impl RangeBounds<usize>) -> Self {
+        self.splice(range, Self::new())
+    }
+
+    /// Keeps only the items for which `keep` returns true, in `O(n)`.
+    ///
+    /// ```
+    /// # use canopy::{Item, SumTree, Summary};
+    /// # #[derive(Clone, Default, Debug, PartialEq)] struct Total(u32);
+    /// # impl Summary for Total { fn add(&mut self, next: &Self) { self.0 += next.0; } }
+    /// # #[derive(Clone, Debug, PartialEq)] struct Num(u32);
+    /// # impl Item for Num { type Summary = Total; fn summary(&self) -> Total { Total(self.0) } }
+    /// let mut tree: SumTree<Num> = (0..10).map(Num).collect();
+    /// tree.retain(|num| num.0 % 4 == 0);
+    /// assert!(tree.iter().eq(&[Num(0), Num(4), Num(8)]));
+    /// ```
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let items = core::mem::take(self).into_iter();
+        *self = items.filter(|item| keep(item)).collect();
+    }
+
+    /// The parts before, in and after `range`, which must be within bounds.
+    fn split_around(self, range: Range<usize>) -> [Option<Root<T>>; 3] {
+        let Some(root) = self.root else {
+            return [None, None, None];
+        };
+        let (rest, right) = root.split(range.end);
+        let (left, middle) = match rest {
+            Some(rest) => rest.split(range.start),
+            None => (None, None),
+        };
+        [left, middle, right]
+    }
+
     /// Iterates over all items.
     ///
     /// ```
@@ -618,17 +710,19 @@ impl<T: Item> SumTree<T> {
         self.descend(reached, item_reached, |_, _| {})?.1
     }
 
-    /// The index of the item found by [`descend`](Self::descend), or the length.
-    pub(crate) fn find_index(
+    /// The item found by [`descend`](Self::descend) and its index, which is the
+    /// length if there is none.
+    pub(crate) fn locate(
         &self,
         reached: impl Fn(&T::Summary) -> bool,
         item_reached: impl Fn(&T) -> bool,
-    ) -> usize {
+    ) -> (usize, Option<&T>) {
         let mut index = 0;
         let found = self.descend(reached, item_reached, |children, i| {
             index += children[..i].iter().map(|child| child.len).sum::<usize>();
         });
-        index + found.map_or(0, |(i, _)| i)
+        let (i, item) = found.unwrap_or((0, None));
+        (index + i, item)
     }
 
     /// The item found by [`descend`](Self::descend), and the way to it.
@@ -709,6 +803,13 @@ impl<T: Item + PartialEq> PartialEq for SumTree<T> {
 
 impl<T: Item + Eq> Eq for SumTree<T> {}
 
+impl<T: Item + Hash> Hash for SumTree<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.len());
+        self.iter().for_each(|item| item.hash(state));
+    }
+}
+
 impl<T: Item> FromIterator<T> for SumTree<T> {
     /// Builds a tree in `O(n)`.
     fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
@@ -730,5 +831,14 @@ impl<'a, T: Item> IntoIterator for &'a SumTree<T> {
 
     fn into_iter(self) -> Iter<'a, T> {
         self.iter()
+    }
+}
+
+impl<T: Item> IntoIterator for SumTree<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter::new(self.root.map(|root| root.child))
     }
 }

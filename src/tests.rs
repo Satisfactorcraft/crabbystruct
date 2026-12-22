@@ -2,12 +2,16 @@
 //! split, merge and graft; `tests/` covers the real node sizes.
 extern crate std;
 
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+// `prop_oneof!` needs the `vec!` macro for more than ten alternatives.
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
+use core::cell::Cell;
+use core::hash::{Hash, Hasher};
 use core::ops::{Bound, RangeBounds};
 use proptest::prelude::*;
+use std::hash::DefaultHasher;
 
 use crate::node::{Child, MAX_INNER, MAX_LEAF, MIN_INNER, MIN_LEAF, Node};
-use crate::{Dimension, Item, RankedMap, SumTree, Summary};
+use crate::{Dimension, Entry, Item, RankedMap, SumTree, Summary};
 
 /// Concatenation: not commutative, so it catches any ordering mistake.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -94,6 +98,8 @@ enum Op {
     Prepend(Vec<Letter>),
     Truncate(prop::sample::Index),
     Rotate(prop::sample::Index),
+    Splice(prop::sample::Index, prop::sample::Index, Vec<Letter>),
+    Retain(u8),
     Snapshot,
 }
 
@@ -109,6 +115,8 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
         2 => letters(80).prop_map(Op::Prepend),
         1 => at().prop_map(Op::Truncate),
         2 => at().prop_map(Op::Rotate),
+        3 => (at(), at(), letters(40)).prop_map(|(a, b, x)| Op::Splice(a, b, x)),
+        1 => (2..6u8).prop_map(Op::Retain),
         1 => Just(Op::Snapshot),
     ];
     prop::collection::vec(op, 0..120)
@@ -169,6 +177,18 @@ proptest! {
                     tail.append(tree);
                     tree = tail;
                     model.rotate_left(i);
+                }
+                Op::Splice(a, b, items) => {
+                    let (a, b) = (a.index(len + 1), b.index(len + 1));
+                    let range = a.min(b)..a.max(b);
+                    check_eq(&tree.slice(range.clone()), &model[range.clone()]);
+                    let old = tree.splice(range.clone(), items.iter().cloned().collect());
+                    let old_model: Vec<_> = model.splice(range, items).collect();
+                    check_eq(&old, &old_model);
+                }
+                Op::Retain(n) => {
+                    tree.retain(|x| x.0 % n != 0);
+                    model.retain(|x| x.0 % n != 0);
                 }
                 Op::Snapshot => snapshots.push((tree.clone(), model.clone())),
             }
@@ -264,6 +284,12 @@ enum MapOp {
     RemoveAt(usize),
     Bump(String),
     Split(String),
+    Entry(String, u32),
+    EntryRemove(String),
+    RemoveRange(String, String),
+    Append(Vec<(String, u32)>),
+    Retain(u32),
+    PopEnds,
     Snapshot,
 }
 
@@ -288,6 +314,12 @@ fn map_ops() -> impl Strategy<Value = Vec<MapOp>> {
         2 => (0..200usize).prop_map(MapOp::RemoveAt),
         2 => key().prop_map(MapOp::Bump),
         1 => key().prop_map(MapOp::Split),
+        6 => (key(), any::<u32>()).prop_map(|(k, v)| MapOp::Entry(k, v)),
+        2 => key().prop_map(MapOp::EntryRemove),
+        1 => (key(), key()).prop_map(|(a, b)| MapOp::RemoveRange(a, b)),
+        2 => prop::collection::vec((key(), any::<u32>()), 0..60).prop_map(MapOp::Append),
+        1 => (2..6u32).prop_map(MapOp::Retain),
+        1 => Just(MapOp::PopEnds),
         1 => Just(MapOp::Snapshot),
     ];
     prop::collection::vec(op, 0..300)
@@ -332,6 +364,41 @@ proptest! {
                         model = high_model;
                     }
                 }
+                MapOp::Entry(k, v) => {
+                    let entry = map.entry(k.clone());
+                    prop_assert_eq!(entry.key(), &k);
+                    prop_assert_eq!(entry.rank(), model.range(..k.clone()).count());
+                    let new = *entry.and_modify(|v| *v ^= 1).or_insert(v);
+                    let expected = *model.entry(k).and_modify(|v| *v ^= 1).or_insert(v);
+                    prop_assert_eq!(new, expected);
+                }
+                MapOp::EntryRemove(k) => {
+                    let removed = match map.entry(k.clone()) {
+                        Entry::Occupied(entry) => Some(entry.remove()),
+                        Entry::Vacant(_) => None,
+                    };
+                    prop_assert_eq!(removed, model.remove_entry(&k));
+                }
+                MapOp::RemoveRange(a, b) => {
+                    let removed = map.remove_range(a.as_str()..b.as_str());
+                    let mut removed_model = model.clone();
+                    removed_model.retain(|k, _| (&a..&b).contains(&k));
+                    model.retain(|k, _| !(&a..&b).contains(&k));
+                    check_map(&removed, &removed_model);
+                }
+                MapOp::Append(entries) => {
+                    model.extend(entries.iter().cloned());
+                    map.append(entries.into_iter().collect());
+                }
+                MapOp::Retain(n) => {
+                    let keep = |_: &String, v: &mut u32| { *v ^= 2; !v.is_multiple_of(n) };
+                    map.retain(keep);
+                    model.retain(keep);
+                }
+                MapOp::PopEnds => {
+                    prop_assert_eq!(map.pop_first(), model.pop_first());
+                    prop_assert_eq!(map.pop_last(), model.pop_last());
+                }
                 MapOp::Snapshot => snapshots.push((map.clone(), model.clone())),
             }
             check_map(&map, &model);
@@ -363,4 +430,163 @@ proptest! {
         prop_assert_eq!(range.len(), expected.len());
         prop_assert!(range.eq(expected));
     }
+}
+
+proptest! {
+    #[test]
+    fn owned_iterators_match_vec(items in letters(200), steps in prop::collection::vec(any::<bool>(), 0..220), share: bool) {
+        let tree: SumTree<Letter> = items.iter().cloned().collect();
+        let shared = share.then(|| tree.clone());
+        let (mut actual, mut expected) = (tree.into_iter(), items.clone().into_iter());
+        for front in steps {
+            if front {
+                prop_assert_eq!(actual.next(), expected.next());
+            } else {
+                prop_assert_eq!(actual.next_back(), expected.next_back());
+            }
+            prop_assert_eq!(actual.len(), expected.len());
+        }
+        prop_assert!(actual.eq(expected));
+        if let Some(shared) = shared {
+            check_eq(&shared, &items);
+        }
+    }
+
+    #[test]
+    fn appending_disjoint_or_overlapping_maps(a in 0..150u32, b in 0..150u32, shift in 0..300u32) {
+        let left = || (100..100 + a).map(|k| (k, 0));
+        let right = || (shift..shift + b).map(|k| (k, 1));
+        let mut map: RankedMap<u32, u32> = left().collect();
+        map.append(right().collect());
+        map.check();
+        prop_assert!(map.iter().eq(&left().chain(right()).collect::<BTreeMap<_, _>>()));
+    }
+
+    /// An inconsistent order may give any result, but must not panic.
+    #[test]
+    fn a_broken_ord_does_not_panic(keys in prop::collection::vec(0..50u8, 0..200)) {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Broken(u8);
+        impl Ord for Broken {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                (self.0.wrapping_mul(37) ^ other.0).cmp(&20)
+            }
+        }
+        impl PartialOrd for Broken {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let mut map = RankedMap::new();
+        for (i, key) in keys.into_iter().map(Broken).enumerate() {
+            match i % 5 {
+                0 | 1 => { map.insert(key, i); }
+                2 => { *map.entry(key).or_insert(i) += 1; }
+                3 => { map.remove(&key); }
+                _ => { map.rank(&key); map.range(&key..&Broken(7)).count(); }
+            }
+            prop_assert_eq!(map.iter().count(), map.len());
+        }
+    }
+}
+
+/// Counts live values, and forbids cloning.
+struct Unique<'a>(&'a Cell<usize>);
+
+impl<'a> Unique<'a> {
+    fn new(live: &'a Cell<usize>) -> Self {
+        live.set(live.get() + 1);
+        Unique(live)
+    }
+}
+
+impl Clone for Unique<'_> {
+    fn clone(&self) -> Self {
+        panic!("cloned an item that is not shared")
+    }
+}
+
+impl Drop for Unique<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+impl Item for Unique<'_> {
+    type Summary = ();
+    fn summary(&self) {}
+}
+
+#[test]
+fn unshared_items_are_moved_and_dropped_once() {
+    let live = Cell::new(0);
+    let mut tree: SumTree<Unique> = (0..500).map(|_| Unique::new(&live)).collect();
+    for i in 0..200 {
+        tree.insert(i * 2, Unique::new(&live)).unwrap();
+        drop(tree.remove(i));
+    }
+    drop(tree.remove_range(50..120));
+    let tail = tree.split_off(100).unwrap();
+    tree.append(tail);
+    assert_eq!(live.get(), 430);
+    let mut kept = 0;
+    tree.retain(|_| {
+        kept += 1;
+        kept % 2 == 0
+    });
+    assert_eq!((tree.len(), live.get()), (215, 215));
+    let mut iter = tree.into_iter();
+    iter.next();
+    iter.next_back();
+    assert_eq!(live.get(), 213);
+    drop(iter);
+    assert_eq!(live.get(), 0);
+}
+
+#[test]
+fn a_panicking_closure_leaves_clones_intact() {
+    let original: SumTree<Letter> = (0..100).map(Letter).collect();
+    let mut changed = original.clone();
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        changed.retain(|letter| {
+            if letter.0 == 50 {
+                panic!("expected")
+            } else {
+                true
+            }
+        });
+    }));
+    assert!(result.is_err());
+    check_eq(&original, &(0..100).map(Letter).collect::<Vec<_>>());
+}
+
+#[test]
+fn equal_trees_of_different_shape_hash_alike() {
+    let hash = |tree: &SumTree<u8>| {
+        let mut hasher = DefaultHasher::new();
+        tree.hash(&mut hasher);
+        hasher.finish()
+    };
+    let collected: SumTree<u8> = (0..100).collect();
+    let mut inserted = SumTree::new();
+    for n in (0..100).rev() {
+        inserted.insert(0, n).unwrap();
+    }
+    assert_eq!(collected, inserted);
+    assert_eq!(hash(&collected), hash(&inserted));
+}
+
+impl Item for u8 {
+    type Summary = ();
+    fn summary(&self) {}
+}
+
+#[test]
+fn everything_is_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<SumTree<Letter>>();
+    check::<crate::Iter<'_, Letter>>();
+    check::<crate::IntoIter<Letter>>();
+    check::<RankedMap<String, u32>>();
+    check::<crate::RankedSet<String>>();
 }

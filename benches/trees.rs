@@ -127,6 +127,11 @@ fn sum_tree(c: &mut Criterion) {
             let tail = tree.split_off(i).unwrap();
             tree.append(tail);
         });
+        batch(c, "sum_tree/splice", n, &at, |&i| {
+            // Moves a tenth of the tree to its front.
+            let moved = tree.remove_range(i..i + n / 10);
+            tree.splice(0..0, moved)
+        });
         batch(c, "sum_tree/snapshot_edit", n, &at, |&i| {
             let snapshot = tree.clone();
             tree.replace(i, Chunk(1));
@@ -167,6 +172,26 @@ fn maps(c: &mut Criterion) {
         batch(c, "btree_map/remove_insert", n, &present, |key| {
             let value = btree.remove(key);
             btree.insert(*key, value.unwrap_or(0))
+        });
+        batch(c, "ranked_map/entry", n, &present, |&key| {
+            *ranked.entry(key).or_insert(0) += 1;
+        });
+        batch(c, "btree_map/entry", n, &present, |&key| {
+            *btree.entry(key).or_insert(0) += 1;
+        });
+        // Every other key is in both maps.
+        let other = || (0..n).map(|i| (i as u64 * 4, 0));
+        let (ranked_other, btree_other): (RankedMap<_, _>, BTreeMap<_, _>) =
+            (other().collect(), other().collect());
+        whole(c, "ranked_map/clone_append", n, || {
+            let mut map = ranked.clone();
+            map.append(ranked_other.clone());
+            map
+        });
+        whole(c, "btree_map/clone_append", n, || {
+            let mut map = btree.clone();
+            map.append(&mut btree_other.clone());
+            map
         });
         whole(c, "ranked_map/iter", n, || ranked.values().sum::<u64>());
         whole(c, "btree_map/iter", n, || btree.values().sum::<u64>());

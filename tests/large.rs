@@ -1,8 +1,8 @@
 //! Public API tests at the real node sizes, on inputs large enough for
 //! several levels.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use canopy::{Item, RankedMap, SumTree, Summary};
+use canopy::{Item, RankedMap, RankedSet, SumTree, Summary};
 
 #[derive(Clone, Default, Debug, PartialEq)]
 struct Total(u64);
@@ -151,4 +151,47 @@ fn trees_can_be_shared_between_threads() {
         }
     });
     assert!(tree.iter().map(|num| num.0).eq(0..10_000));
+}
+
+#[test]
+fn random_splices_match_vec() {
+    let mut random = Random(5);
+    let mut model: Vec<Num> = (0..20_000).map(Num).collect();
+    let mut tree: SumTree<Num> = model.iter().cloned().collect();
+    for step in 0..500 {
+        let start = random.below(model.len() + 1);
+        let end = (start + random.below(400)).min(model.len());
+        let new: Vec<Num> = (0..random.below(400) as u64)
+            .map(|n| Num(n + step))
+            .collect();
+        assert!(tree.slice(start..end).iter().eq(&model[start..end]));
+        let old = tree.splice(start..end, new.iter().cloned().collect());
+        assert!(old.into_iter().eq(model.splice(start..end, new)));
+    }
+    check(&tree, &model);
+}
+
+#[test]
+fn random_set_edits_match_btreeset() {
+    let mut random = Random(6);
+    let mut model = BTreeSet::new();
+    let mut set = RankedSet::new();
+    for _ in 0..50_000 {
+        let value = random.below(10_000);
+        if random.below(3) > 0 {
+            assert_eq!(set.insert(value), model.insert(value));
+        } else {
+            assert_eq!(set.remove(&value), model.remove(&value));
+        }
+    }
+    assert!(set.iter().eq(&model));
+    assert!(set.range(&2_000..&3_000).eq(model.range(2_000..3_000)));
+    let high = set.split_off(&5_000);
+    assert!(high.iter().eq(&model.split_off(&5_000)));
+    let total = set.len() + high.len();
+    // Once joined end to end, once with every element already present.
+    set.append(high.clone());
+    set.append(high.clone());
+    assert_eq!(set.len(), total);
+    assert!(set.iter().rev().take(high.len()).eq(high.iter().rev()));
 }
