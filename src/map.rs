@@ -2,11 +2,15 @@ use alloc::vec::Vec;
 use core::{
     borrow::Borrow,
     fmt,
+    hash::{Hash, Hasher},
     iter::FusedIterator,
-    ops::{Bound, RangeBounds},
+    ops::{Bound, Range, RangeBounds},
 };
 
-use crate::{Item, Iter, SumTree, Summary, node::Path, tree::clamp};
+use crate::{
+    Entry, IntoIter, Item, Iter, OccupiedEntry, SumTree, Summary, VacantEntry, node::Path,
+    tree::clamp,
+};
 
 /// A sorted map that knows the position of every key.
 ///
@@ -31,18 +35,18 @@ use crate::{Item, Iter, SumTree, Summary, node::Path, tree::clamp};
 /// assert_eq!(map.select(0), Some((&"apple", &5)));
 /// ```
 pub struct RankedMap<K: Ord + Clone, V: Clone> {
-    tree: SumTree<Entry<K, V>>,
+    pub(crate) tree: SumTree<Pair<K, V>>,
 }
 
 #[derive(Clone)]
-struct Entry<K, V> {
-    key: K,
-    value: V,
+pub(crate) struct Pair<K, V> {
+    pub(crate) key: K,
+    pub(crate) value: V,
 }
 
 /// The largest key of a subtree, which is that of its last item.
 #[derive(Clone)]
-struct MaxKey<K>(Option<K>);
+pub(crate) struct MaxKey<K>(Option<K>);
 
 impl<K> Default for MaxKey<K> {
     fn default() -> Self {
@@ -68,7 +72,7 @@ impl<K: Clone> Summary for MaxKey<K> {
     }
 }
 
-impl<K: Clone, V: Clone> Item for Entry<K, V> {
+impl<K: Clone, V: Clone> Item for Pair<K, V> {
     type Summary = MaxKey<K>;
 
     fn summary(&self) -> MaxKey<K> {
@@ -138,15 +142,16 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
             let other: &Q = other.borrow();
             if after { other > key } else { other >= key }
         };
-        self.tree.find_index(
+        let found = self.tree.locate(
             |max| max.0.as_ref().is_some_and(reached),
             |entry| reached(&entry.key),
-        )
+        );
+        found.0
     }
 
     /// The entry of `key`, if present, and the path to it or to where it would
     /// be inserted. `None` if the map is empty.
-    fn trace<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(Path, Option<&Entry<K, V>>)>
+    fn trace<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(Path, Option<&Pair<K, V>>)>
     where
         K: Borrow<Q>,
     {
@@ -222,11 +227,11 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
                 Some(core::mem::replace(&mut entry.value, value))
             }
             Some((path, None)) => {
-                self.tree.insert_at(path, Entry { key, value });
+                self.tree.insert_at(path, Pair { key, value });
                 None
             }
             None => {
-                self.tree.push(Entry { key, value });
+                self.tree.push(Pair { key, value });
                 None
             }
         }
@@ -258,6 +263,121 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
     /// ```
     pub fn remove_at(&mut self, rank: usize) -> Option<(K, V)> {
         self.tree.remove(rank).map(|entry| (entry.key, entry.value))
+    }
+
+    /// Looks up `key` once, to then inspect, insert, change or remove it.
+    ///
+    /// ```
+    /// use canopy::RankedMap;
+    /// let mut counts = RankedMap::new();
+    /// for word in ["a", "b", "a"] {
+    ///     *counts.entry(word).or_default() += 1;
+    /// }
+    /// assert!(counts.iter().eq([(&"a", &2), (&"b", &1)]));
+    /// ```
+    pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
+        let (index, found) = self.tree.locate(
+            |max| max.0.as_ref().is_some_and(|max| *max >= key),
+            |entry| entry.key >= key,
+        );
+        if found.is_some_and(|entry| entry.key == key) {
+            Entry::Occupied(OccupiedEntry { map: self, index })
+        } else {
+            Entry::Vacant(VacantEntry {
+                map: self,
+                index,
+                key,
+            })
+        }
+    }
+
+    /// Removes and returns the entry with the smallest key.
+    ///
+    /// ```
+    /// use canopy::RankedMap;
+    /// let mut map: RankedMap<u32, &str> = [(20, "y"), (10, "x")].into_iter().collect();
+    /// assert_eq!(map.pop_first(), Some((10, "x")));
+    /// ```
+    pub fn pop_first(&mut self) -> Option<(K, V)> {
+        self.remove_at(0)
+    }
+
+    /// Removes and returns the entry with the largest key.
+    ///
+    /// ```
+    /// use canopy::RankedMap;
+    /// let mut map: RankedMap<u32, &str> = [(20, "y"), (10, "x")].into_iter().collect();
+    /// assert_eq!(map.pop_last(), Some((20, "y")));
+    /// ```
+    pub fn pop_last(&mut self) -> Option<(K, V)> {
+        self.remove_at(self.len().checked_sub(1)?)
+    }
+
+    /// Removes the entries whose keys are in `range` and returns them, in
+    /// `O(log n)`.
+    ///
+    /// ```
+    /// use canopy::RankedMap;
+    /// let mut map: RankedMap<u32, ()> = (0..10).map(|key| (key, ())).collect();
+    /// let removed = map.remove_range(&2..&8);
+    /// assert!(removed.keys().eq(&[2, 3, 4, 5, 6, 7]));
+    /// assert!(map.keys().eq(&[0, 1, 8, 9]));
+    /// ```
+    pub fn remove_range<'q, Q: Ord + ?Sized + 'q>(&mut self, range: impl RangeBounds<&'q Q>) -> Self
+    where
+        K: Borrow<Q>,
+    {
+        let ranks = self.ranks(range);
+        RankedMap {
+            tree: self.tree.remove_range(ranks),
+        }
+    }
+
+    /// Keeps only the entries for which `keep` returns true, in `O(n)`.
+    ///
+    /// ```
+    /// use canopy::RankedMap;
+    /// let mut map: RankedMap<u32, u32> = (0..10).map(|key| (key, key)).collect();
+    /// map.retain(|key, value| { *value += 1; key % 5 == 0 });
+    /// assert!(map.iter().eq([(&0, &1), (&5, &6)]));
+    /// ```
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        let pairs = core::mem::take(&mut self.tree).into_iter();
+        self.tree = pairs
+            .filter_map(|mut pair| keep(&pair.key, &mut pair.value).then_some(pair))
+            .collect();
+    }
+
+    /// Moves all entries of `other` into this map. Where both have a key, the
+    /// value of `other` wins.
+    ///
+    /// Takes `O(log n)` if the keys of one map all come before those of the
+    /// other, and is never slower than about linear in the total size.
+    ///
+    /// ```
+    /// use canopy::RankedMap;
+    /// let mut map: RankedMap<u32, &str> = [(1, "a"), (2, "b")].into_iter().collect();
+    /// map.append([(2, "B"), (3, "C")].into_iter().collect());
+    /// assert!(map.values().eq(&["a", "B", "C"]));
+    /// ```
+    pub fn append(&mut self, mut other: Self) {
+        let ends = |map: &Self| Some((map.first()?.0.clone(), map.last()?.0.clone()));
+        let (Some((first, last)), Some((other_first, other_last))) = (ends(self), ends(&other))
+        else {
+            // At least one of them is empty.
+            return self.tree.append(other.tree);
+        };
+        if last < other_first {
+            self.tree.append(other.tree);
+        } else if other_last < first {
+            other.tree.append(core::mem::take(&mut self.tree));
+            *self = other;
+        } else if other.len() < self.len() / 16 {
+            self.extend(other);
+        } else {
+            // Sorting two sorted runs merges them, preferring the later one.
+            *self = core::mem::take(self).into_iter().chain(other).collect();
+        }
     }
 
     /// The number of keys less than `key`, which does not need to be present.
@@ -383,6 +503,14 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
     where
         K: Borrow<Q>,
     {
+        self.range_by_rank(self.ranks(range))
+    }
+
+    /// The positions of the keys in `range`. May end before it starts.
+    fn ranks<'q, Q: Ord + ?Sized + 'q>(&self, range: impl RangeBounds<&'q Q>) -> Range<usize>
+    where
+        K: Borrow<Q>,
+    {
         let start = match range.start_bound() {
             Bound::Included(key) => self.search(*key, false),
             Bound::Excluded(key) => self.search(*key, true),
@@ -393,7 +521,7 @@ impl<K: Ord + Clone, V: Clone> RankedMap<K, V> {
             Bound::Excluded(key) => self.search(*key, false),
             Bound::Unbounded => self.len(),
         };
-        self.range_by_rank(start..end)
+        start..end
     }
 
     /// Iterates over the entries at a range of positions, such as one page of a
@@ -461,6 +589,13 @@ impl<K: Ord + Clone, V: Clone + PartialEq> PartialEq for RankedMap<K, V> {
 
 impl<K: Ord + Clone, V: Clone + Eq> Eq for RankedMap<K, V> {}
 
+impl<K: Ord + Clone + Hash, V: Clone + Hash> Hash for RankedMap<K, V> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.len());
+        self.iter().for_each(|entry| entry.hash(state));
+    }
+}
+
 impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for RankedMap<K, V> {
     /// Sorts the entries and builds the map in bulk. If a key occurs more than
     /// once, the last value wins.
@@ -476,7 +611,7 @@ impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for RankedMap<K, V> {
         });
         let entries = entries.into_iter();
         RankedMap {
-            tree: entries.map(|(key, value)| Entry { key, value }).collect(),
+            tree: entries.map(|(key, value)| Pair { key, value }).collect(),
         }
     }
 }
@@ -508,7 +643,7 @@ impl<'a, K: Ord + Clone, V: Clone> IntoIterator for &'a RankedMap<K, V> {
 /// assert_eq!(iter.len(), 2);
 /// ```
 pub struct MapIter<'a, K: Clone, V: Clone> {
-    entries: Iter<'a, Entry<K, V>>,
+    entries: Iter<'a, Pair<K, V>>,
 }
 
 impl<'a, K: Clone, V: Clone> Iterator for MapIter<'a, K, V> {
@@ -550,5 +685,59 @@ impl<K: Clone, V: Clone> Clone for MapIter<'_, K, V> {
 impl<K: Clone + fmt::Debug, V: Clone + fmt::Debug> fmt::Debug for MapIter<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> IntoIterator for RankedMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = MapIntoIter<K, V>;
+
+    fn into_iter(self) -> MapIntoIter<K, V> {
+        MapIntoIter {
+            entries: self.tree.into_iter(),
+        }
+    }
+}
+
+/// An iterator that takes the entries out of a [`RankedMap`], in key order.
+///
+/// ```
+/// use canopy::RankedMap;
+/// let map: RankedMap<u32, String> = [(2, "y".into()), (1, "x".into())].into_iter().collect();
+/// let values: Vec<String> = map.into_iter().map(|(_, value)| value).collect();
+/// assert_eq!(values, ["x", "y"]);
+/// ```
+pub struct MapIntoIter<K: Clone, V: Clone> {
+    entries: IntoIter<Pair<K, V>>,
+}
+
+impl<K: Clone, V: Clone> Iterator for MapIntoIter<K, V> {
+    type Item = (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<(K, V)> {
+        self.entries.next().map(|entry| (entry.key, entry.value))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl<K: Clone, V: Clone> DoubleEndedIterator for MapIntoIter<K, V> {
+    #[inline]
+    fn next_back(&mut self) -> Option<(K, V)> {
+        let entry = self.entries.next_back()?;
+        Some((entry.key, entry.value))
+    }
+}
+
+impl<K: Clone, V: Clone> ExactSizeIterator for MapIntoIter<K, V> {}
+impl<K: Clone, V: Clone> FusedIterator for MapIntoIter<K, V> {}
+
+impl<K: Clone, V: Clone> fmt::Debug for MapIntoIter<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.entries.len();
+        f.debug_struct("MapIntoIter").field("len", &len).finish()
     }
 }

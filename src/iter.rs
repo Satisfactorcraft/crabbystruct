@@ -1,4 +1,8 @@
-use alloc::vec::Vec;
+use alloc::{
+    collections::VecDeque,
+    sync::Arc,
+    vec::{self, Vec},
+};
 use core::{fmt, iter::FusedIterator, ops::Range, slice};
 
 use crate::{
@@ -200,5 +204,95 @@ impl<T: Item> Clone for Iter<'_, T> {
 impl<T: Item + fmt::Debug> fmt::Debug for Iter<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+/// An iterator that takes the items out of a [`SumTree`](crate::SumTree).
+///
+/// Items are only cloned if they are shared with another tree.
+///
+/// ```
+/// # use canopy::{Item, SumTree};
+/// # #[derive(Clone, Debug, PartialEq)] struct Num(u32);
+/// # impl Item for Num { type Summary = (); fn summary(&self) {} }
+/// let tree: SumTree<Num> = (0..5).map(Num).collect();
+/// let mut iter = tree.into_iter();
+/// assert_eq!(iter.next(), Some(Num(0)));
+/// assert_eq!(iter.next_back(), Some(Num(4)));
+/// assert_eq!(iter.len(), 3);
+/// ```
+pub struct IntoIter<T: Item> {
+    front: vec::IntoIter<T>,
+    /// The subtrees between `front` and `back` that are still whole.
+    middle: VecDeque<Child<T>>,
+    back: vec::IntoIter<T>,
+    len: usize,
+}
+
+impl<T: Item> IntoIter<T> {
+    pub(crate) fn new(root: Option<Child<T>>) -> Self {
+        IntoIter {
+            front: Vec::new().into_iter(),
+            len: root.as_ref().map_or(0, |root| root.len),
+            middle: root.into_iter().collect(),
+            back: Vec::new().into_iter(),
+        }
+    }
+}
+
+impl<T: Item> Iterator for IntoIter<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        self.len = self.len.saturating_sub(1);
+        loop {
+            if let Some(item) = self.front.next() {
+                return Some(item);
+            }
+            let Some(child) = self.middle.pop_front() else {
+                return self.back.next();
+            };
+            match Arc::unwrap_or_clone(child.node) {
+                Node::Leaf(items) => self.front = items.into_iter(),
+                Node::Inner(children) => {
+                    for child in children.into_iter().rev() {
+                        self.middle.push_front(child);
+                    }
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
+
+impl<T: Item> DoubleEndedIterator for IntoIter<T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        self.len = self.len.saturating_sub(1);
+        loop {
+            if let Some(item) = self.back.next_back() {
+                return Some(item);
+            }
+            let Some(child) = self.middle.pop_back() else {
+                return self.front.next_back();
+            };
+            match Arc::unwrap_or_clone(child.node) {
+                Node::Leaf(items) => self.back = items.into_iter(),
+                Node::Inner(children) => self.middle.extend(children),
+            }
+        }
+    }
+}
+
+impl<T: Item> ExactSizeIterator for IntoIter<T> {}
+impl<T: Item> FusedIterator for IntoIter<T> {}
+
+impl<T: Item + fmt::Debug> fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IntoIter").field("len", &self.len).finish()
     }
 }
